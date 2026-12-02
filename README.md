@@ -487,6 +487,8 @@ shell:
 
 Standard heredoc forms (`<<EOF`, `<<-EOF`, `<<'EOF'`) are also supported and the terminator placement requirement (column 0 for `<<EOF`, leading tabs only for `<<-EOF`) is preserved after formatting.
 
+Heredocs are found the way bash finds them. A `<<` inside quotes or a comment doesn't start one, the delimiter may be quoted in any way bash allows (`<<'END SCRIPT'`, `<<\EOF`), and the body ends only at a line that is exactly the delimiter (after the `\n` escapes described above).
+
 #### Invalid shell
 
 If `shfmt` cannot parse the shell body, `snakefmt` raises an `InvalidShell` error rather than silently leaving the block unformatted.

@@ -279,6 +279,84 @@ class TestFormatPythonStringLiteralHeredocs:
                 "    cat <<EOF\nbody line\nEOF\n    echo done\n",
                 id="heredoc-after-shift-operator",
             ),
+            pytest.param(
+                # `<<` inside a (multi-line) quoted string is not a heredoc, even
+                # when a later line matches its "delimiter".
+                "perl -e '{{\n    print 1<<2;\n}}'\ncat <<2\npayload\n2\necho done\n",
+                "    perl -e '{{\n    print 1<<2;\n}}'\n"
+                "    cat <<2\npayload\n2\n    echo done\n",
+                id="shift-in-multiline-quote-then-heredoc",
+            ),
+            pytest.param(
+                "# usage: cat <<EOF\necho done\n",
+                "    # usage: cat <<EOF\n    echo done\n",
+                id="heredoc-in-comment",
+            ),
+            pytest.param(
+                # Only a line that is exactly `EOF` ends a <<EOF heredoc; `\tEOF`
+                # (a tab once rendered) is body text.
+                "cat <<EOF\n\\tEOF\npayload\nEOF\necho done\n",
+                "    cat <<EOF\n\\tEOF\npayload\nEOF\n    echo done\n",
+                id="escaped-tab-before-terminator-is-body",
+            ),
+            pytest.param(
+                "cat <<-EOF\n\\tbody\n\\tEOF\necho done\n",
+                "    cat <<-EOF\n\\tbody\n\\tEOF\n    echo done\n",
+                id="dash-terminator-with-escaped-tab",
+            ),
+            pytest.param(
+                # The text after a `\n` escape lands on its own line once rendered.
+                "python <<!EOF!\n    \\nprint(1)\n    \\n!EOF!\necho done\n",
+                "    python <<!EOF!\n    \\nprint(1)\n    \\n!EOF!\n    echo done\n",
+                id="indented-escaped-newline-terminator",
+            ),
+            pytest.param(
+                # An empty delimiter ends at the first empty line.
+                "cat <<''\nfirst\n)\n\necho done\n",
+                "    cat <<''\nfirst\n)\n\n    echo done\n",
+                id="empty-delimiter",
+            ),
+            pytest.param(
+                "cat <<A <<B\na body\nA\nb body\nB\necho done\n",
+                "    cat <<A <<B\na body\nA\nb body\nB\n    echo done\n",
+                id="two-heredocs-on-one-line",
+            ),
+            pytest.param(
+                # The heredoc belongs to the command inside the backticks (which
+                # shfmt rewrites to $(...)).
+                'x=`cat <<EOF\nhi\nEOF\n`\necho "$x"\n',
+                '    x=$(\n        cat <<EOF\nhi\nEOF\n    )\n    echo "$x"\n',
+                id="heredoc-in-backticks",
+            ),
+            pytest.param(
+                "cat <<$'EOF'\nhi\nEOF\necho done\n",
+                "    cat <<$'EOF'\nhi\nEOF\n    echo done\n",
+                id="ansi-c-quoted-terminator",
+            ),
+            pytest.param(
+                # `\ #` is an escaped space then `#` inside the word: no comment.
+                "echo a\\ #<<EOF\nhi\nEOF\necho done\n",
+                "    echo a\\ # <<EOF\nhi\nEOF\n    echo done\n",
+                id="hash-after-escaped-space-is-not-a-comment",
+            ),
+            pytest.param(
+                # `\\n` renders as a literal backslash and `n`, not a newline.
+                "cat <<EOF\na\\\\nEOF\nEOF\necho done\n",
+                "    cat <<EOF\na\\\\nEOF\nEOF\n    echo done\n",
+                id="escaped-backslash-n-is-body",
+            ),
+            pytest.param(
+                # Snakemake strips the command, so blanks after the last line go.
+                "cat <<EOF\nhi\nEOF  \n",
+                "    cat <<EOF\nhi\nEOF  \n",
+                id="trailing-blanks-on-last-terminator",
+            ),
+            pytest.param(
+                # The body starts after the whole command line, continuation included.
+                "cat <<EOF \\\n    | sort\nb\na\nEOF\necho done\n",
+                "    cat <<EOF | sort\nb\na\nEOF\n    echo done\n",
+                id="command-line-continued-after-heredoc-start",
+            ),
         ],
     )
     def test_heredoc_indentation(self, body, expected_body):
@@ -317,6 +395,12 @@ class TestFormatPythonStringLiteralHeredocs:
             '        """'
         )
         assert format_python_string_literal(literal, target_indent=2) == expected
+
+    def test_raw_string_backslash_n_is_not_an_escape(self):
+        # In r"""...""" a `\n` stays a backslash and an `n`, so `a\nEOF` is body.
+        literal = 'r"""\ncat <<EOF\na\\nEOF\nEOF\necho done\n"""'
+        expected = 'r"""\n    cat <<EOF\na\\nEOF\nEOF\n    echo done\n    """'
+        assert format_python_string_literal(literal, target_indent=1) == expected
 
     def test_command_after_escaped_terminator_still_indented(self):
         # `\n!EOF!` ends the heredoc once Python turns `\n` into a newline, so the

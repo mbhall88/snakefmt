@@ -75,12 +75,54 @@ def _invoke_shfmt(code: str) -> str:
     return process.stdout
 
 
-# `<<` or `<<-` (not a `<<<` here-string), then the delimiter word. Bash allows any
-# quoting in the word: 'END SCRIPT', "EOF", \EOF, E"OF".
-_HEREDOC_START = re.compile(
-    r"(?<!<)<<(?!<)-?\s*((?:'[^']*'|\"[^\"]*\"|\\.|[^\s<>|;&()'\"\\])+)"
-)
-_WORD_QUOTING = re.compile(r"'([^']*)'|\"([^\"]*)\"|\\(.)")
+def _scan_shell_line(line: str, state: str | None) -> tuple[str | None, list[int]]:
+    """Track shell quoting through one line, starting in quote `state` (None, "'",
+    '"' or '`').
+
+    Returns the quote state at the end of the line and the positions of each `<<`
+    (but not `<<<`) that is outside quotes and comments. A `<<` inside a backtick
+    command substitution counts: the heredoc belongs to the command inside it.
+    """
+    heredoc_starts: list[int] = []
+    word_start = True  # Whether a `#` here would start a comment
+    i = 0
+    n = len(line)
+    while i < n:
+        char = line[i]
+        if state == "'":
+            if char == "'":
+                state = None
+        elif state == '"':
+            if char == "\\":
+                i += 1  # Skip escaped character inside double quotes
+            elif char == '"':
+                state = None
+        else:  # Outside quotes, or inside a `...` command substitution
+            if char == "\\":
+                i += 1  # Skip escaped character
+            elif char == "#" and word_start and state is None:
+                break  # Rest of line is comment: ignore
+            elif char == "`":
+                state = None if state == "`" else "`"
+            elif char in "'\"" and state is None:
+                state = char
+            elif line.startswith("<<<", i):
+                i += 2  # Here-string, not a heredoc
+            elif line.startswith("<<", i):
+                heredoc_starts.append(i)
+                i += 1
+            # Comments can only start at the beginning of a word
+            word_start = char.isspace() or char in ";|&()"
+        i += 1
+    return state, heredoc_starts
+
+
+# `<<` or `<<-`, then the delimiter word. Bash allows any quoting in the word:
+# 'END SCRIPT', "EOF", \EOF, E"OF", $'EOF'.
+_HEREDOC_START = re.compile(r"<<(-?)\s*((?:'[^']*'|\"[^\"]*\"|\\.|[^\s<>|;&()'\"\\])+)")
+_WORD_QUOTING = re.compile(r"\$?'([^']*)'|\$?\"([^\"]*)\"|\\(.)")
+# A `\n` escape that is not itself escaped (`\\n` renders as a literal `\n`)
+_NEWLINE_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\n")
 _HEREDOC_TOKEN_FMT = "__SNAKEFMT_HEREDOC_{nonce}_{idx}__"
 
 
@@ -89,16 +131,52 @@ def _heredoc_terminator(word: str) -> str:
     return _WORD_QUOTING.sub(lambda m: "".join(g or "" for g in m.groups()), word)
 
 
-def _looks_like_terminator(line: str, delim: str) -> bool:
-    stripped = line.rstrip()
-    if not stripped.endswith(delim):
-        return False
-    prefix = stripped[: -len(delim)]
-    return re.fullmatch(r"[\s]*(\\[a-z])*", prefix) is not None
+def _ends_heredoc(line: str, delim: str, strip_tabs: bool, raw: bool) -> bool:
+    """Whether bash reads `line` as the heredoc terminator once Python renders the
+    string's escapes (none, for a `raw` string).
+
+    A `\\n` escape starts a new line when rendered, so only the text after the last
+    one counts. It must be exactly `delim`, after stripping leading tabs (or `\\t`
+    escapes) for `<<-`.
+    """
+    last_line = line.rstrip("\n")
+    if not raw:
+        escapes = list(_NEWLINE_ESCAPE.finditer(last_line))
+        if escapes:
+            last_line = last_line[escapes[-1].end() :]
+    if strip_tabs:
+        last_line = re.sub(r"^\t+" if raw else r"^(?:\t|\\t)+", "", last_line)
+    return last_line == delim
 
 
-def _mask_heredocs(code: str) -> tuple[str, tuple[tuple[str, str], ...]]:
-    """Replace heredoc body+terminator with a placeholder so shfmt can parse around it.
+def _continues(line: str, state: str | None, raw: bool) -> bool:
+    """Whether bash joins the next line onto `line` (quote `state` at its end).
+
+    That takes an unpaired backslash before the newline once Python has rendered
+    the string: in a non-`raw` string `\\\\` becomes `\\`, and Python joins the
+    lines itself on an odd trailing backslash.
+    """
+    text = line.rstrip("\n")
+    n = len(text) - len(text.rstrip("\\"))
+    if not raw and n % 2 == 1:
+        return True
+    rendered = n if raw else n // 2
+    return rendered % 2 == 1 and state != "'"
+
+
+def _mask_heredocs(
+    code: str, raw: bool = False
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Replace each heredoc body+terminator with a placeholder so shfmt can parse
+    around it and nothing re-indents it.
+
+    Heredocs are found as bash finds them: `<<` outside quotes and comments, ending
+    at the line `_ends_heredoc` accepts. Their bodies start after the command line,
+    which may continue over several lines, and several heredocs started on one
+    command line have their bodies one after another. A `<<` with no terminator
+    after it is not a heredoc (e.g. a `1<<2` shift); a truly unclosed heredoc is
+    left for shfmt to reject. Snakemake strips the whole command, so the last
+    non-blank line may end in blanks.
 
     Returns (masked_code, blocks) where blocks[i] is (token, original_block_text).
     """
@@ -106,42 +184,43 @@ def _mask_heredocs(code: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     out_lines: list[str] = []
     blocks: list[tuple[str, str]] = []
     lines = code.splitlines(keepends=True)
+    last_nonblank = max((j for j, ln in enumerate(lines) if ln.strip()), default=-1)
+    state: str | None = None
+
+    def ends(j: int, delim: str, strip_tabs: bool) -> bool:
+        line = lines[j].rstrip() if j == last_nonblank else lines[j]
+        return _ends_heredoc(line, delim, strip_tabs, raw)
 
     i = 0
     while i < len(lines):
-        line = lines[i]
-        m = _HEREDOC_START.search(line)
-        if not m:
+        starts: list[tuple[str, int]] = []
+        while True:  # Read one command line
+            line = lines[i]
             out_lines.append(line)
             i += 1
-            continue
-
-        delim = _heredoc_terminator(m.group(1))
-        out_lines.append(line)
-        i += 1
-
-        body_start = i
-        terminator_idx: int | None = None
-        while i < len(lines):
-            if _looks_like_terminator(lines[i], delim):
-                terminator_idx = i
+            state, positions = _scan_shell_line(line, state)
+            starts.extend((line, pos) for pos in positions)
+            if i == len(lines) or not _continues(line, state, raw):
                 break
-            i += 1
 
-        if terminator_idx is None:
-            # No terminator: not a heredoc (e.g. a `1<<2` shift). Keep scanning
-            # from the next line; a truly unclosed heredoc is left for shfmt to
-            # reject.
-            i = body_start
-            continue
+        for line, pos in starts:
+            m = _HEREDOC_START.match(line, pos)
+            if not m:
+                continue
+            strip_tabs = m.group(1) == "-"
+            delim = _heredoc_terminator(m.group(2))
+            end = next(
+                (j for j in range(i, len(lines)) if ends(j, delim, strip_tabs)),
+                None,
+            )
+            if end is None:
+                continue
 
-        original_block = "".join(lines[body_start : terminator_idx + 1])
-        token = _HEREDOC_TOKEN_FMT.format(nonce=nonce, idx=len(blocks))
-        blocks.append((token, original_block))
-
-        out_lines.append(token + "\n")
-        out_lines.append(delim + "\n")
-        i = terminator_idx + 1
+            token = _HEREDOC_TOKEN_FMT.format(nonce=nonce, idx=len(blocks))
+            blocks.append((token, "".join(lines[i : end + 1])))
+            out_lines.append(token + "\n")
+            out_lines.append(delim + "\n")
+            i = end + 1
 
     return "".join(out_lines), tuple(blocks)
 
@@ -159,8 +238,9 @@ def _unmask_heredocs(code: str, blocks: tuple[tuple[str, str], ...]) -> str:
     return code
 
 
-def format_shell_code(code: str, indent: str = "") -> str:
-    """Format shell code using shfmt and indent each line by `indent`.
+def format_shell_code(code: str, indent: str = "", raw: bool = False) -> str:
+    """Format shell code using shfmt and indent each line by `indent`. `raw` says
+    the code is the content of a raw Python string, where `\\n` is not an escape.
 
     Heredoc bodies, `{{...}}` escaped brace pairs and Snakemake `{var}`
     placeholders are masked as one-line tokens until after indenting, so they come
@@ -168,7 +248,7 @@ def format_shell_code(code: str, indent: str = "") -> str:
     them (issue #337). Heredocs are masked first so a brace token can't hide a
     heredoc start, and are restored last because a brace group may contain one.
     """
-    masked, heredoc_blocks = _mask_heredocs(code)
+    masked, heredoc_blocks = _mask_heredocs(code, raw)
     masked, brace_tokens, brace_originals = _mask_braces(masked)
     formatted = _invoke_shfmt(masked)
     formatted = _indent_outside_multiline_strings(formatted, indent)
@@ -192,44 +272,12 @@ def _indent_outside_multiline_strings(text: str, indent: str) -> str:
     masked as one-line tokens when this runs.
     """
     out_lines: list[str] = []
-    state: str | None = None  # Can be: None, "'", '"', '`'
+    state: str | None = None
 
     for line in text.splitlines(keepends=True):
         # Do not indent lines starting inside a multiline string.
         should_indent = state is None
-
-        # Scan character by character to track quote/backtick state transitions
-        i = 0
-        n = len(line)
-        while i < n:
-            char = line[i]
-            if state == "'":
-                if char == "'":
-                    state = None
-            elif state == '"':
-                if char == "\\":
-                    i += 1  # Skip escaped character inside double quotes
-                elif char == '"':
-                    state = None
-            elif state == "`":
-                if char == "\\":
-                    i += 1  # Skip escaped character inside backticks
-                elif char == "`":
-                    state = None
-            else:  # state is None
-                if char == "\\":
-                    i += 1  # Skip escaped character in normal code
-                elif char == "#":
-                    # Comments can only start at the beginning of a word
-                    if i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()":
-                        break  # Rest of line is comment: ignore
-                elif char == "'":
-                    state = "'"
-                elif char == '"':
-                    state = '"'
-                elif char == "`":
-                    state = "`"
-            i += 1
+        state, _ = _scan_shell_line(line, state)
 
         if should_indent and line.strip():
             out_lines.append(indent + line)
@@ -262,7 +310,9 @@ def format_python_string_literal(literal: str, target_indent: int = 0) -> str:
     content = match.group(3)
 
     used_indent = TAB * target_indent
-    indented_content = format_shell_code(content, used_indent)
+    indented_content = format_shell_code(
+        content, used_indent, raw="r" in prefix.lower()
+    )
 
     # Ensure it ends with a single newline before the closing quotes
     indented_content = indented_content.rstrip("\n") + "\n"
