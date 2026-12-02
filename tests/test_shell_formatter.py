@@ -197,6 +197,11 @@ def test_format_shell_code_truly_unclosed_heredoc_raises():
         format_shell_code(code)
 
 
+def test_format_shell_code_heredoc_operator_without_delimiter_raises():
+    with pytest.raises(InvalidShell, match="must be followed by a word"):
+        format_shell_code("cat <<\n")
+
+
 def test_format_shell_code_long_line_no_spurious_wrap():
     # shfmt with -i 4 -ci -bn is syntactic only — no length-based line wrapping.
     # Mask tokens (~50 chars each) must not cause spurious line breaks post-unmask.
@@ -374,6 +379,13 @@ class TestFormatPythonStringLiteralHeredocs:
                 "((x = (1<<2) + 1))\ncat <<EOF\n2\nEOF\necho done\n",
                 "    ((x = (1 << 2) + 1))\n    cat <<EOF\n2\nEOF\n    echo done\n",
                 id="shift-in-arithmetic-command",
+            ),
+            pytest.param(
+                "echo $((1 +\n2))\ncat <<EOF\nbody\nEOF\necho done\n",
+                # shfmt adds a line continuation inside the arithmetic
+                "    echo $((1 + \\\n    2))\n"
+                "    cat <<EOF\nbody\nEOF\n    echo done\n",
+                id="arithmetic-over-two-lines",
             ),
         ],
     )
