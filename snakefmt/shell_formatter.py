@@ -76,6 +76,20 @@ def _invoke_shfmt(code: str) -> str:
     return process.stdout
 
 
+def _arithmetic_end(line: str, i: int) -> int:
+    """Index of the `)` that closes an arithmetic `((` whose content starts at
+    `line[i]`, or the last index of `line` if it doesn't close on this line."""
+    depth = 2
+    for j in range(i, len(line)):
+        if line[j] == "(":
+            depth += 1
+        elif line[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(line) - 1
+
+
 class _LineScan(NamedTuple):
     state: str | None  # Quote state at the end of the line
     heredoc_starts: list[int]  # Positions of `<<` outside quotes and comments
@@ -113,6 +127,9 @@ def _scan_shell_line(line: str, state: str | None) -> _LineScan:
                 state = None if state == "`" else "`"
             elif char in "'\"" and state is None:
                 state = char
+            elif line.startswith("$((", i) or (line.startswith("((", i) and word_start):
+                # Arithmetic, where `<<` is a shift: skip to the closing `))`
+                i = _arithmetic_end(line, line.index("((", i) + 2)
             elif line.startswith("<<<", i):
                 i += 2  # Here-string, not a heredoc
             elif line.startswith("<<", i):

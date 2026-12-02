@@ -363,6 +363,18 @@ class TestFormatPythonStringLiteralHeredocs:
                 "    cat << \\\n        EOF\nhi\nEOF\n    echo done\n",
                 id="line-continuation-before-delimiter",
             ),
+            pytest.param(
+                # `<<` in arithmetic is a shift, even when a later heredoc body has
+                # a line matching its "delimiter".
+                "echo $((1<<2))\ncat <<EOF\n1\n2\nEOF\necho done\n",
+                "    echo $((1 << 2))\n    cat <<EOF\n1\n2\nEOF\n    echo done\n",
+                id="shift-in-arithmetic-expansion",
+            ),
+            pytest.param(
+                "((x = (1<<2) + 1))\ncat <<EOF\n2\nEOF\necho done\n",
+                "    ((x = (1 << 2) + 1))\n    cat <<EOF\n2\nEOF\n    echo done\n",
+                id="shift-in-arithmetic-command",
+            ),
         ],
     )
     def test_heredoc_indentation(self, body, expected_body):
