@@ -75,8 +75,18 @@ def _invoke_shfmt(code: str) -> str:
     return process.stdout
 
 
-_HEREDOC_START = re.compile(r"<<-?\s*['\"]?([^'\"\s<>|;&()]+)['\"]?")
+# `<<` or `<<-` (not a `<<<` here-string), then the delimiter word. Bash allows any
+# quoting in the word: 'END SCRIPT', "EOF", \EOF, E"OF".
+_HEREDOC_START = re.compile(
+    r"(?<!<)<<(?!<)-?\s*((?:'[^']*'|\"[^\"]*\"|\\.|[^\s<>|;&()'\"\\])+)"
+)
+_WORD_QUOTING = re.compile(r"'([^']*)'|\"([^\"]*)\"|\\(.)")
 _HEREDOC_TOKEN_FMT = "__SNAKEFMT_HEREDOC_{nonce}_{idx}__"
+
+
+def _heredoc_terminator(word: str) -> str:
+    """The line that ends a heredoc: its delimiter word with the quoting removed."""
+    return _WORD_QUOTING.sub(lambda m: "".join(g or "" for g in m.groups()), word)
 
 
 def _looks_like_terminator(line: str, delim: str) -> bool:
@@ -106,7 +116,7 @@ def _mask_heredocs(code: str) -> tuple[str, tuple[tuple[str, str], ...]]:
             i += 1
             continue
 
-        delim = m.group(1)
+        delim = _heredoc_terminator(m.group(1))
         out_lines.append(line)
         i += 1
 
@@ -119,8 +129,11 @@ def _mask_heredocs(code: str) -> tuple[str, tuple[tuple[str, str], ...]]:
             i += 1
 
         if terminator_idx is None:
-            out_lines.extend(lines[body_start:])
-            return "".join(out_lines), tuple(blocks)
+            # No terminator: not a heredoc (e.g. a `1<<2` shift). Keep scanning
+            # from the next line; a truly unclosed heredoc is left for shfmt to
+            # reject.
+            i = body_start
+            continue
 
         original_block = "".join(lines[body_start : terminator_idx + 1])
         token = _HEREDOC_TOKEN_FMT.format(nonce=nonce, idx=len(blocks))
@@ -149,17 +162,18 @@ def _unmask_heredocs(code: str, blocks: tuple[tuple[str, str], ...]) -> str:
 def format_shell_code(code: str, indent: str = "") -> str:
     """Format shell code using shfmt and indent each line by `indent`.
 
-    Snakemake `{var}` placeholders, `{{...}}` escaped brace pairs and heredoc
-    bodies are masked as one-line tokens until after indenting, so they come back
-    verbatim: shfmt never reformats them and the indent is never added inside them
-    (issue #337).
+    Heredoc bodies, `{{...}}` escaped brace pairs and Snakemake `{var}`
+    placeholders are masked as one-line tokens until after indenting, so they come
+    back verbatim: shfmt never reformats them and the indent is never added inside
+    them (issue #337). Heredocs are masked first so a brace token can't hide a
+    heredoc start, and are restored last because a brace group may contain one.
     """
-    masked, brace_tokens, brace_originals = _mask_braces(code)
-    masked, heredoc_blocks = _mask_heredocs(masked)
+    masked, heredoc_blocks = _mask_heredocs(code)
+    masked, brace_tokens, brace_originals = _mask_braces(masked)
     formatted = _invoke_shfmt(masked)
     formatted = _indent_outside_multiline_strings(formatted, indent)
-    formatted = _unmask_heredocs(formatted, heredoc_blocks)
-    return _unmask_braces(formatted, brace_tokens, brace_originals)
+    formatted = _unmask_braces(formatted, brace_tokens, brace_originals)
+    return _unmask_heredocs(formatted, heredoc_blocks)
 
 
 # Matches any Python triple-quoted string literal, with or without a prefix (f, r, b,

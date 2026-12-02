@@ -243,6 +243,42 @@ class TestFormatPythonStringLiteralHeredocs:
                 "    cat <<EOF\nbody\nEOF\n    echo done\n",
                 id="command-after-heredoc-indented",
             ),
+            pytest.param(
+                # Bash allows any quoting in the delimiter word; the terminator is
+                # the word with the quoting removed.
+                "cat <<'END SCRIPT'\npayload\nEND SCRIPT\necho done\n",
+                "    cat <<'END SCRIPT'\npayload\nEND SCRIPT\n    echo done\n",
+                id="quoted-terminator-with-space",
+            ),
+            pytest.param(
+                "cat <<\\EOF\npayload\nEOF\necho done\n",
+                "    cat <<\\EOF\npayload\nEOF\n    echo done\n",
+                id="backslash-quoted-terminator",
+            ),
+            pytest.param(
+                'cat <<E"OF"\npayload\nEOF\necho done\n',
+                '    cat <<E"OF"\npayload\nEOF\n    echo done\n',
+                id="partly-quoted-terminator",
+            ),
+            pytest.param(
+                # <<< is a here-string, not a heredoc: the next line is ordinary code.
+                'cat <<< "$x"\necho done\n',
+                '    cat <<<"$x"\n    echo done\n',
+                id="here-string-is-not-a-heredoc",
+            ),
+            pytest.param(
+                "{{ cat <<EOF; }} >{output}\nbody line\nEOF\necho done\n",
+                "    {{ cat <<EOF; }} >{output}\nbody line\nEOF\n    echo done\n",
+                id="heredoc-started-inside-brace-group",
+            ),
+            pytest.param(
+                # A `<<` with no terminator after it is not a heredoc; a real one
+                # later on must still be found.
+                "perl -e '{{ print 1<<2 }}'\ncat <<EOF\nbody line\nEOF\necho done\n",
+                "    perl -e '{{ print 1<<2 }}'\n"
+                "    cat <<EOF\nbody line\nEOF\n    echo done\n",
+                id="heredoc-after-shift-operator",
+            ),
         ],
     )
     def test_heredoc_indentation(self, body, expected_body):
