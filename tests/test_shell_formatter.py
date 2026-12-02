@@ -408,6 +408,15 @@ class TestFormatPythonStringLiteralHeredocs:
         expected = 'r"""\n    cat <<EOF\na\\nEOF\nEOF\n    echo done\n    """'
         assert format_python_string_literal(literal, target_indent=1) == expected
 
+    def test_raw_string_comment_ending_in_backslash_does_not_continue(self):
+        # Bash doesn't continue a comment onto the next line, so the heredoc on
+        # that line is real. (In a non-raw string Python joins the lines itself.)
+        literal = 'r"""\n# comment \\\ncat <<EOF\nbody\nEOF\necho done\n"""'
+        expected = (
+            'r"""\n    # comment \\\n    cat <<EOF\nbody\nEOF\n    echo done\n    """'
+        )
+        assert format_python_string_literal(literal, target_indent=1) == expected
+
     def test_command_after_escaped_terminator_still_indented(self):
         # `\n!EOF!` ends the heredoc once Python turns `\n` into a newline, so the
         # command after it is ordinary shell and must be indented.

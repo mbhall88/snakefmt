@@ -1,6 +1,7 @@
 import re
 import subprocess
 import uuid
+from typing import NamedTuple
 
 from snakefmt.exceptions import InvalidShell
 
@@ -75,13 +76,19 @@ def _invoke_shfmt(code: str) -> str:
     return process.stdout
 
 
-def _scan_shell_line(line: str, state: str | None) -> tuple[str | None, list[int]]:
+class _LineScan(NamedTuple):
+    state: str | None  # Quote state at the end of the line
+    heredoc_starts: list[int]  # Positions of `<<` outside quotes and comments
+    ends_in_comment: bool
+
+
+def _scan_shell_line(line: str, state: str | None) -> _LineScan:
     """Track shell quoting through one line, starting in quote `state` (None, "'",
     '"' or '`').
 
-    Returns the quote state at the end of the line and the positions of each `<<`
-    (but not `<<<`) that is outside quotes and comments. A `<<` inside a backtick
-    command substitution counts: the heredoc belongs to the command inside it.
+    A `<<` (but not `<<<`) counts as a heredoc start outside quotes and comments,
+    and also inside a backtick command substitution: the heredoc belongs to the
+    command inside it.
     """
     heredoc_starts: list[int] = []
     word_start = True  # Whether a `#` here would start a comment
@@ -101,7 +108,7 @@ def _scan_shell_line(line: str, state: str | None) -> tuple[str | None, list[int
             if char == "\\":
                 i += 1  # Skip escaped character
             elif char == "#" and word_start and state is None:
-                break  # Rest of line is comment: ignore
+                return _LineScan(state, heredoc_starts, ends_in_comment=True)
             elif char == "`":
                 state = None if state == "`" else "`"
             elif char in "'\"" and state is None:
@@ -114,7 +121,7 @@ def _scan_shell_line(line: str, state: str | None) -> tuple[str | None, list[int
             # Comments can only start at the beginning of a word
             word_start = char.isspace() or char in ";|&()"
         i += 1
-    return state, heredoc_starts
+    return _LineScan(state, heredoc_starts, ends_in_comment=False)
 
 
 # `<<` or `<<-`, then the delimiter word. Bash allows any quoting in the word:
@@ -149,19 +156,19 @@ def _ends_heredoc(line: str, delim: str, strip_tabs: bool, raw: bool) -> bool:
     return last_line == delim
 
 
-def _continues(line: str, state: str | None, raw: bool) -> bool:
-    """Whether bash joins the next line onto `line` (quote `state` at its end).
+def _continues(line: str, scan: _LineScan, raw: bool) -> bool:
+    """Whether the next line joins onto `line` (`scan` is its `_scan_shell_line`).
 
-    That takes an unpaired backslash before the newline once Python has rendered
-    the string: in a non-`raw` string `\\\\` becomes `\\`, and Python joins the
-    lines itself on an odd trailing backslash.
+    In a non-`raw` string Python joins the lines itself on an odd trailing
+    backslash, and renders `\\\\` as `\\`. Bash then joins them on an unpaired
+    backslash before the newline, except inside single quotes or a comment.
     """
     text = line.rstrip("\n")
     n = len(text) - len(text.rstrip("\\"))
     if not raw and n % 2 == 1:
         return True
     rendered = n if raw else n // 2
-    return rendered % 2 == 1 and state != "'"
+    return rendered % 2 == 1 and scan.state != "'" and not scan.ends_in_comment
 
 
 def _mask_heredocs(
@@ -200,13 +207,14 @@ def _mask_heredocs(
             out_lines.append(line)
             physical.append(line)
             i += 1
-            state, _ = _scan_shell_line(line, state)
-            if i == len(lines) or not _continues(line, state, raw):
+            scan = _scan_shell_line(line, state)
+            state = scan.state
+            if i == len(lines) or not _continues(line, scan, raw):
                 break
         # The command line as bash reads it, with each continuation removed
         command = "".join(ln.rstrip("\n")[:-1] for ln in physical[:-1]) + physical[-1]
 
-        for pos in _scan_shell_line(command, start_state)[1]:
+        for pos in _scan_shell_line(command, start_state).heredoc_starts:
             m = _HEREDOC_START.match(command, pos)
             if not m:
                 continue
@@ -280,7 +288,7 @@ def _indent_outside_multiline_strings(text: str, indent: str) -> str:
     for line in text.splitlines(keepends=True):
         # Do not indent lines starting inside a multiline string.
         should_indent = state is None
-        state, _ = _scan_shell_line(line, state)
+        state = _scan_shell_line(line, state).state
 
         if should_indent and line.strip():
             out_lines.append(indent + line)
