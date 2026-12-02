@@ -357,6 +357,12 @@ class TestFormatPythonStringLiteralHeredocs:
                 "    cat <<EOF | sort\nb\na\nEOF\n    echo done\n",
                 id="command-line-continued-after-heredoc-start",
             ),
+            pytest.param(
+                # A line continuation inside the operator: bash reads `cat <<EOF`.
+                "cat <<\\\nEOF\nhi\nEOF\necho done\n",
+                "    cat << \\\n        EOF\nhi\nEOF\n    echo done\n",
+                id="line-continuation-before-delimiter",
+            ),
         ],
     )
     def test_heredoc_indentation(self, body, expected_body):

@@ -193,18 +193,21 @@ def _mask_heredocs(
 
     i = 0
     while i < len(lines):
-        starts: list[tuple[str, int]] = []
+        start_state = state
+        physical: list[str] = []
         while True:  # Read one command line
             line = lines[i]
             out_lines.append(line)
+            physical.append(line)
             i += 1
-            state, positions = _scan_shell_line(line, state)
-            starts.extend((line, pos) for pos in positions)
+            state, _ = _scan_shell_line(line, state)
             if i == len(lines) or not _continues(line, state, raw):
                 break
+        # The command line as bash reads it, with each continuation removed
+        command = "".join(ln.rstrip("\n")[:-1] for ln in physical[:-1]) + physical[-1]
 
-        for line, pos in starts:
-            m = _HEREDOC_START.match(line, pos)
+        for pos in _scan_shell_line(command, start_state)[1]:
+            m = _HEREDOC_START.match(command, pos)
             if not m:
                 continue
             strip_tabs = m.group(1) == "-"
