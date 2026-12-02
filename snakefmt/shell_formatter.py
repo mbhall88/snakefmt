@@ -19,8 +19,9 @@ _DOUBLE_BRACE_PATTERN = re.compile(r"\{\{.*?\}\}", flags=re.DOTALL)
 _SINGLE_BRACE_PATTERN = re.compile(r"(?<!\{)\{([a-zA-Z0-9_][^{}]*)\}(?!\})")
 
 
-def _mask_snakemake_vars(code: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    """Replace Snakemake placeholders and escaped brace pairs with opaque tokens.
+def _mask_braces(code: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Replace `{{...}}` escaped brace pairs (whether or not they contain a
+    variable) and single `{var}` Snakemake placeholders with opaque tokens.
 
     Masks in two passes: `{{...}}` first, then single `{var}` placeholders. This
     ordering prevents the single-brace pattern from matching inside double-brace
@@ -30,7 +31,7 @@ def _mask_snakemake_vars(code: str) -> tuple[str, tuple[str, ...], tuple[str, ..
     with literal text that happens to look like a mask token.
 
     Returns (masked_code, tokens, originals) — tokens[i] is the exact string
-    inserted for originals[i], so _unmask_snakemake_vars can replace by value
+    inserted for originals[i], so _unmask_braces can replace by value
     rather than by reconstructing the template.
     """
     nonce = uuid.uuid4().hex
@@ -48,10 +49,10 @@ def _mask_snakemake_vars(code: str) -> tuple[str, tuple[str, ...], tuple[str, ..
     return code, tuple(tokens), tuple(originals)
 
 
-def _unmask_snakemake_vars(
+def _unmask_braces(
     code: str, tokens: tuple[str, ...], originals: tuple[str, ...]
 ) -> str:
-    """Reverse of `_mask_snakemake_vars`. Replaces each token by its stored
+    """Reverse of `_mask_braces`. Replaces each token by its stored
     string value rather than re-constructing from a template."""
     for token, original in zip(reversed(tokens), reversed(originals)):
         code = code.replace(token, original)
@@ -74,6 +75,7 @@ def _invoke_shfmt(code: str) -> str:
     return process.stdout
 
 
+_HEREDOC_START = re.compile(r"<<-?\s*['\"]?([^'\"\s<>|;&()]+)['\"]?")
 _HEREDOC_TOKEN_FMT = "__SNAKEFMT_HEREDOC_{nonce}_{idx}__"
 
 
@@ -132,34 +134,33 @@ def _mask_heredocs(code: str) -> tuple[str, tuple[tuple[str, str], ...]]:
 
 
 def _unmask_heredocs(code: str, blocks: tuple[tuple[str, str], ...]) -> str:
-    """Restore heredoc bodies + terminators masked by _mask_heredocs."""
+    """Restore heredoc bodies + terminators masked by _mask_heredocs.
+
+    Each token line and the delimiter line after it are replaced, indentation
+    included, so the original body and terminator come back verbatim even after
+    the block indent has been added.
+    """
     for token, original in blocks:
-        marker = re.compile(re.escape(token) + r"[^\n]*\n[^\n]*\n")
+        marker = re.compile(r"[ \t]*" + re.escape(token) + r"[^\n]*\n[^\n]*\n")
         code = marker.sub(lambda _m: original, code, count=1)
     return code
 
 
-def _format_shell_code_keep_var_masks(
-    code: str,
-) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    """Format shell code with shfmt, leaving Snakemake `{var}` placeholders and
-    `{{...}}` escaped brace pairs masked as one-line tokens.
+def format_shell_code(code: str, indent: str = "") -> str:
+    """Format shell code using shfmt and indent each line by `indent`.
 
-    Returns (formatted, tokens, originals) for `_unmask_snakemake_vars`.
+    Snakemake `{var}` placeholders, `{{...}}` escaped brace pairs and heredoc
+    bodies are masked as one-line tokens until after indenting, so they come back
+    verbatim: shfmt never reformats them and the indent is never added inside them
+    (issue #337).
     """
-    masked, var_tokens, var_originals = _mask_snakemake_vars(code)
+    masked, brace_tokens, brace_originals = _mask_braces(code)
     masked, heredoc_blocks = _mask_heredocs(masked)
     formatted = _invoke_shfmt(masked)
+    formatted = _indent_outside_multiline_strings(formatted, indent)
     formatted = _unmask_heredocs(formatted, heredoc_blocks)
-    return formatted, var_tokens, var_originals
+    return _unmask_braces(formatted, brace_tokens, brace_originals)
 
-
-def format_shell_code(code: str) -> str:
-    """Format shell code using shfmt, preserving Snakemake `{var}` placeholders."""
-    return _unmask_snakemake_vars(*_format_shell_code_keep_var_masks(code))
-
-
-_HEREDOC_START = re.compile(r"<<-?\s*['\"]?([^'\"\s<>|;&()]+)['\"]?")
 
 # Matches any Python triple-quoted string literal, with or without a prefix (f, r, b,
 # etc.). Uses `"{3}|'{3}` so the closing backreference \2 matches the same quote style
@@ -167,68 +168,54 @@ _HEREDOC_START = re.compile(r"<<-?\s*['\"]?([^'\"\s<>|;&()]+)['\"]?")
 _TRIPLE_QUOTE_RE = re.compile(r"""^([a-zA-Z]*)("{3}|'{3})([\s\S]*?)(\2)$""")
 
 
-def _indent_preserving_heredocs(text: str, indent: str) -> str:
-    """Indent each line by `indent`, skipping heredoc bodies, heredoc terminator
-    lines, and multi-line shell string literals (single/double quotes or backticks).
+def _indent_outside_multiline_strings(text: str, indent: str) -> str:
+    """Indent each non-blank line by `indent`, skipping lines that start inside a
+    multi-line shell string literal (single/double quotes or backticks).
 
-    shfmt does not reformat heredoc bodies or re-indent multiline string literal
-    bodies. This function mirrors that — it adds the target indent to outer command
-    lines but leaves heredoc and multiline string content untouched.
+    shfmt does not re-indent multiline string literal bodies. This function mirrors
+    that — it adds the target indent to outer command lines but leaves multiline
+    string content untouched. Heredoc bodies need no handling here: they are still
+    masked as one-line tokens when this runs.
     """
     out_lines: list[str] = []
-    state: str | None = None  # Can be: None, "'", '"', '`', 'HEREDOC'
-    heredoc_delim: str | None = None
+    state: str | None = None  # Can be: None, "'", '"', '`'
 
     for line in text.splitlines(keepends=True):
-        stripped = line.rstrip("\n")
-
-        # Do not indent lines starting inside a multiline string or heredoc.
+        # Do not indent lines starting inside a multiline string.
         should_indent = state is None
 
-        if state == "HEREDOC":
-            if stripped == heredoc_delim or stripped.lstrip("\t") == heredoc_delim:
-                state = None
-                heredoc_delim = None
-        else:
-            # Scan character by character to track quote/backtick state transitions
-            i = 0
-            n = len(line)
-            while i < n:
-                char = line[i]
-                if state == "'":
-                    if char == "'":
-                        state = None
-                elif state == '"':
-                    if char == "\\":
-                        i += 1  # Skip escaped character inside double quotes
-                    elif char == '"':
-                        state = None
-                elif state == "`":
-                    if char == "\\":
-                        i += 1  # Skip escaped character inside backticks
-                    elif char == "`":
-                        state = None
-                else:  # state is None
-                    if char == "\\":
-                        i += 1  # Skip escaped character in normal code
-                    elif char == "#":
-                        # Comments can only start at the beginning of a word
-                        if i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()":
-                            break  # Rest of line is comment: ignore
-                    elif char == "'":
-                        state = "'"
-                    elif char == '"':
-                        state = '"'
-                    elif char == "`":
-                        state = "`"
-                i += 1
-
-            # If we end the line in state None, check if a new heredoc starts
-            if state is None:
-                m = _HEREDOC_START.search(line)
-                if m:
-                    state = "HEREDOC"
-                    heredoc_delim = m.group(1)
+        # Scan character by character to track quote/backtick state transitions
+        i = 0
+        n = len(line)
+        while i < n:
+            char = line[i]
+            if state == "'":
+                if char == "'":
+                    state = None
+            elif state == '"':
+                if char == "\\":
+                    i += 1  # Skip escaped character inside double quotes
+                elif char == '"':
+                    state = None
+            elif state == "`":
+                if char == "\\":
+                    i += 1  # Skip escaped character inside backticks
+                elif char == "`":
+                    state = None
+            else:  # state is None
+                if char == "\\":
+                    i += 1  # Skip escaped character in normal code
+                elif char == "#":
+                    # Comments can only start at the beginning of a word
+                    if i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()":
+                        break  # Rest of line is comment: ignore
+                elif char == "'":
+                    state = "'"
+                elif char == '"':
+                    state = '"'
+                elif char == "`":
+                    state = "`"
+            i += 1
 
         if should_indent and line.strip():
             out_lines.append(indent + line)
@@ -260,21 +247,11 @@ def format_python_string_literal(literal: str, target_indent: int = 0) -> str:
     quote = match.group(2)
     content = match.group(3)
 
-    formatted_content, var_tokens, var_originals = _format_shell_code_keep_var_masks(
-        content
-    )
+    used_indent = TAB * target_indent
+    indented_content = format_shell_code(content, used_indent)
 
     # Ensure it ends with a single newline before the closing quotes
-    formatted_content = formatted_content.rstrip("\n") + "\n"
-
-    # Indent the content, preserving heredoc terminator placement. This runs before
-    # unmasking so a multi-line `{{...}}` brace group is still a one-line token: its
-    # inner lines come back verbatim instead of gaining the indent again (issue #337).
-    used_indent = TAB * target_indent
-    indented_content = _indent_preserving_heredocs(formatted_content, used_indent)
-    indented_content = _unmask_snakemake_vars(
-        indented_content, var_tokens, var_originals
-    )
+    indented_content = indented_content.rstrip("\n") + "\n"
 
     # Prepend a newline if the first line is indented so it drops below opening quote
     if indented_content and not indented_content.startswith("\n"):

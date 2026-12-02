@@ -2,7 +2,7 @@ import pytest
 
 from snakefmt.exceptions import InvalidShell
 from snakefmt.shell_formatter import (
-    _indent_preserving_heredocs,
+    _indent_outside_multiline_strings,
     format_python_string_literal,
     format_shell_code,
 )
@@ -205,41 +205,51 @@ def test_format_shell_code_long_line_no_spurious_wrap():
     assert format_shell_code(unformatted) == unformatted
 
 
-class TestIndentPreservingHeredocs:
+class TestIndentOutsideMultilineStrings:
     def test_plain_lines_indented(self):
         text = "echo hello\necho world\n"
-        result = _indent_preserving_heredocs(text, "    ")
+        result = _indent_outside_multiline_strings(text, "    ")
         assert result == "    echo hello\n    echo world\n"
 
     def test_blank_lines_not_indented(self):
         text = "echo hi\n\necho bye\n"
-        result = _indent_preserving_heredocs(text, "    ")
+        result = _indent_outside_multiline_strings(text, "    ")
         assert result == "    echo hi\n\n    echo bye\n"
-
-    def test_heredoc_body_and_terminator_not_indented(self):
-        text = "cat <<EOF\nbody line\nEOF\n"
-        result = _indent_preserving_heredocs(text, "    ")
-        assert result == "    cat <<EOF\nbody line\nEOF\n"
-
-    def test_heredoc_dash_terminator_with_leading_tabs(self):
-        # <<-EOF: terminator may have leading tabs — still recognised as terminator.
-        text = "cat <<-EOF\n\tbody line\n\tEOF\n"
-        result = _indent_preserving_heredocs(text, "    ")
-        assert result == "    cat <<-EOF\n\tbody line\n\tEOF\n"
-
-    def test_heredoc_quoted_terminator(self):
-        # <<'EOF' suppresses substitution in the body but terminator is same word.
-        text = "cat <<'EOF'\nbody line\nEOF\n"
-        result = _indent_preserving_heredocs(text, "    ")
-        assert result == "    cat <<'EOF'\nbody line\nEOF\n"
-
-    def test_multiple_commands_after_heredoc(self):
-        text = "cat <<EOF\nbody\nEOF\necho done\n"
-        result = _indent_preserving_heredocs(text, "    ")
-        assert result == "    cat <<EOF\nbody\nEOF\n    echo done\n"
 
 
 class TestFormatPythonStringLiteralHeredocs:
+    @pytest.mark.parametrize(
+        "body, expected_body",
+        [
+            pytest.param(
+                "cat <<EOF\nbody line\nEOF\n",
+                "    cat <<EOF\nbody line\nEOF\n",
+                id="body-and-terminator-not-indented",
+            ),
+            pytest.param(
+                # <<-EOF: terminator may have leading tabs — still recognised.
+                "cat <<-EOF\n\tbody line\n\tEOF\n",
+                "    cat <<-EOF\n\tbody line\n\tEOF\n",
+                id="dash-terminator-with-leading-tabs",
+            ),
+            pytest.param(
+                # <<'EOF' suppresses substitution in the body; same terminator word.
+                "cat <<'EOF'\nbody line\nEOF\n",
+                "    cat <<'EOF'\nbody line\nEOF\n",
+                id="quoted-terminator",
+            ),
+            pytest.param(
+                "cat <<EOF\nbody\nEOF\necho done\n",
+                "    cat <<EOF\nbody\nEOF\n    echo done\n",
+                id="command-after-heredoc-indented",
+            ),
+        ],
+    )
+    def test_heredoc_indentation(self, body, expected_body):
+        literal = f'"""\n{body}"""'
+        expected = f'"""\n{expected_body}    """'
+        assert format_python_string_literal(literal, target_indent=1) == expected
+
     def test_heredoc_terminator_at_column_zero(self):
         # <<EOF: terminator must remain at column 0 after snakefmt indentation.
         # The user writes the heredoc with the terminator at col 0 in the source.
@@ -268,6 +278,20 @@ class TestFormatPythonStringLiteralHeredocs:
             '"""\n'
             "        python <<!EOF!\n"
             "\\nif True:\n\npass\n\n\\n\n!EOF!\n"
+            '        """'
+        )
+        assert format_python_string_literal(literal, target_indent=2) == expected
+
+    def test_command_after_escaped_terminator_still_indented(self):
+        # `\n!EOF!` ends the heredoc once Python turns `\n` into a newline, so the
+        # command after it is ordinary shell and must be indented.
+        literal = '"""\npython <<!EOF!\n\\nprint(1)\n\\n!EOF!\necho after\n"""'
+        expected = (
+            '"""\n'
+            "        python <<!EOF!\n"
+            "\\nprint(1)\n"
+            "\\n!EOF!\n"
+            "        echo after\n"
             '        """'
         )
         assert format_python_string_literal(literal, target_indent=2) == expected
@@ -354,25 +378,25 @@ class TestFormatPythonStringLiteralMultilineStrings:
         assert f2 == '"""\n        """'
 
 
-def test_indent_preserving_heredocs_direct_edge_cases():
+def test_indent_outside_multiline_strings_direct_edge_cases():
     # 1. Backtick state transition
     text = "echo `line 1\nline 2\nline 3`\n"
-    res = _indent_preserving_heredocs(text, "    ")
+    res = _indent_outside_multiline_strings(text, "    ")
     assert res == "    echo `line 1\nline 2\nline 3`\n"
 
     # 2. Escaped backtick inside backticks
     text = "echo `line 1 \\` line 2`\n"
-    res = _indent_preserving_heredocs(text, "    ")
+    res = _indent_outside_multiline_strings(text, "    ")
     assert res == "    echo `line 1 \\` line 2`\n"
 
     # 3. Escaped double quote inside double quotes
     text = 'echo "line 1 \\" line 2"\n'
-    res = _indent_preserving_heredocs(text, "    ")
+    res = _indent_outside_multiline_strings(text, "    ")
     assert res == '    echo "line 1 \\" line 2"\n'
 
     # 4. Escaped backslash in normal code
     text = "echo \\\\\n"
-    res = _indent_preserving_heredocs(text, "    ")
+    res = _indent_outside_multiline_strings(text, "    ")
     assert res == "    echo \\\\\n"
 
     # 5. Comment boundaries after control characters and inside words (valid syntax)
@@ -387,7 +411,7 @@ def test_indent_preserving_heredocs_direct_edge_cases():
         ")# control )\n"
         "echo foo#bar\n"
     )
-    res = _indent_preserving_heredocs(text, "    ")
+    res = _indent_outside_multiline_strings(text, "    ")
     assert res == (
         "    # start comment\n"
         "    echo bar;# control ;\n"
